@@ -185,6 +185,82 @@ class TestOutputMaskingAndCommandValidation:
             with pytest.raises(ValueError):
                 proc._build_ai_command("hello", tmp_path)
 
+    def test_validate_ai_binary_untrusted_regular_file(self, tmp_path: Path) -> None:
+        """Untrusted non-symlink binary error reports the path without symlink annotation."""
+        binary = tmp_path / "opencode"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+
+        proc = Processor(
+            gitlab=MagicMock(),
+            discord=MagicMock(),
+            state=MagicMock(),
+            gitlab_username="bot",
+            label_in_progress="In progress",
+            label_review="Review",
+        )
+
+        with pytest.raises(ValueError) as exc_info:
+            proc._validate_ai_binary(str(binary))
+
+        msg = str(exc_info.value)
+        assert f"untrusted directory: {binary}." in msg
+        assert "symlink" not in msg
+        assert "PosixPath" not in msg
+
+    def test_validate_ai_binary_untrusted_symlink_reports_target(self, tmp_path: Path) -> None:
+        """Untrusted symlink binary error explicitly indicates symlink and resolved real path."""
+        target = tmp_path / "opt" / "opencode"
+        target.parent.mkdir()
+        target.write_text("#!/bin/sh\n")
+        target.chmod(0o755)
+
+        link = tmp_path / "bin" / "opencode"
+        link.parent.mkdir()
+        link.symlink_to(target)
+
+        proc = Processor(
+            gitlab=MagicMock(),
+            discord=MagicMock(),
+            state=MagicMock(),
+            gitlab_username="bot",
+            label_in_progress="In progress",
+            label_review="Review",
+        )
+
+        with pytest.raises(ValueError) as exc_info:
+            proc._validate_ai_binary(str(link))
+
+        msg = str(exc_info.value)
+        assert f"{link} (symlink -> {target.resolve()})" in msg
+
+    def test_validate_ai_binary_untrusted_resolved_parent_reports_real_path(self, tmp_path: Path) -> None:
+        """Binary reached via a symlinked parent directory reports the resolved real path."""
+        real_dir = tmp_path / "real_dir"
+        real_dir.mkdir()
+        binary = real_dir / "opencode"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+
+        link_dir = tmp_path / "link_dir"
+        link_dir.symlink_to(real_dir)
+        via_link_dir = link_dir / "opencode"
+
+        proc = Processor(
+            gitlab=MagicMock(),
+            discord=MagicMock(),
+            state=MagicMock(),
+            gitlab_username="bot",
+            label_in_progress="In progress",
+            label_review="Review",
+        )
+
+        with pytest.raises(ValueError) as exc_info:
+            proc._validate_ai_binary(str(via_link_dir))
+
+        msg = str(exc_info.value)
+        assert f"{via_link_dir} (resolved to {binary.resolve()})" in msg
+
 
 class TestWatcherLifecycleAndSSRF:
     """Tests for Watcher SSRF DNS checks, hostname pinning, lock file, and main loop."""

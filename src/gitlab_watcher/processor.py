@@ -228,14 +228,22 @@ class Processor:
             # Remove Path(real_binary_path).is_relative_to(cwd) to prevent path traversal via malicious project repo
             # is_trusted = True
                 
+            if binary_path.is_symlink():
+                path_desc = f"{binary} (symlink -> {real_binary_path})"
+            elif str(binary_path) != real_binary_path:
+                path_desc = f"{binary} (resolved to {real_binary_path})"
+            else:
+                path_desc = binary
+
             if not is_trusted:
+                trusted_user_dir_strs = [str(d) for d in trusted_user_dirs]
                 raise ValueError(
-                    f"AI tool binary located in untrusted directory: {binary}. "
-                    f"Binary must be in {TRUSTED_BINARY_DIRS} or {trusted_user_dirs}"
+                    f"AI tool binary located in untrusted directory: {path_desc}. "
+                    f"Binary must be in {TRUSTED_BINARY_DIRS} or {trusted_user_dir_strs}"
                 )
 
             if not os.access(real_binary_path, os.X_OK):
-                raise ValueError(f"AI tool binary is not executable: {binary}")
+                raise ValueError(f"AI tool binary is not executable: {path_desc}")
                 
             return real_binary_path
 
