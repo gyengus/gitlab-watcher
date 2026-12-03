@@ -1,0 +1,39 @@
+[
+  {
+    "id": 900101,
+    "iid": 14,
+    "project_id": 42,
+    "title": "Fix token refresh race condition",
+    "description": "Occurs when two workers refresh simultaneously.",
+    "state": "opened",
+    "created_at": "2026-01-10T09:15:00.000Z",
+    "updated_at": "2026-01-10T09:20:00.000Z",
+    "closed_at": null,
+    "labels": ["bug", "agent:Senior Software Engineer"],
+    "milestone": null,
+    "assignees": [
+      {
+        "id": 7,
+        "username": "watcher-bot",
+        "name": "Watcher Bot",
+        "state": "active"
+      }
+    ],
+    "author": {
+      "id": 12,
+      "username": "alice",
+      "name": "Alice Dev",
+      "state": "active"
+    },
+    "type": "ISSUE",
+    "web_url": "https://git.example.com/team/demo/-/issues/14",
+    "time_stats": {
+      "time_estimate": 0,
+      "total_time_spent": 0
+    },
+    "future_gitlab_18_field": {
+      "nested": true
+    }
+  }
+]
+

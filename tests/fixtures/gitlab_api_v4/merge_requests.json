@@ -1,0 +1,44 @@
+[
+  {
+    "id": 500201,
+    "iid": 23,
+    "project_id": 42,
+    "title": "Resolve \"Fix token refresh race condition\"",
+    "description": "Closes #14",
+    "state": "opened",
+    "draft": false,
+    "work_in_progress": false,
+    "source_branch": "14-fix-token-refresh",
+    "target_branch": "master",
+    "sha": "0123456789abcdef0123456789abcdef01234567",
+    "merge_status": "can_be_merged",
+    "detailed_merge_status": "mergeable",
+    "author": {
+      "id": 7,
+      "username": "watcher-bot",
+      "name": "Watcher Bot",
+      "state": "active"
+    },
+    "labels": ["Review", "bug"],
+    "web_url": "https://git.example.com/team/demo/-/merge_requests/23",
+    "references": {
+      "short": "!23",
+      "relative": "!23",
+      "full": "team/demo!23"
+    }
+  },
+  {
+    "id": 500202,
+    "iid": 24,
+    "project_id": 42,
+    "title": "MR from deleted author",
+    "description": null,
+    "state": "opened",
+    "source_branch": "24-ghost-mr",
+    "target_branch": "master",
+    "author": null,
+    "labels": [],
+    "web_url": "https://git.example.com/team/demo/-/merge_requests/24"
+  }
+]
+

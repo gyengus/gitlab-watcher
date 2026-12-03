@@ -37,7 +37,7 @@ class GitOps:
             
         # Command-specific allowlist of safe flags
         SAFE_COMMANDS = {
-            "rev-parse": {"--abbrev-ref", "--verify", "--", "HEAD", "@{u}"},
+            "rev-parse": {"--abbrev-ref", "--verify", "--end-of-options", "--", "HEAD", "@{u}"},
             "checkout": {"-b", "--"},
             "pull": {"--"},
             "push": {"-u", "--"},
@@ -61,8 +61,8 @@ class GitOps:
             if command == "log" and re.match(r"^-n\d+$", arg):
                  return arg
                  
-            # Explicitly allow the standard git argument separator "--"
-            if arg == "--":
+            # Explicitly allow the standard git argument separator "--" only for subcommands
+            if arg == "--" and command is not None:
                 return arg
                  
             raise ValueError(f"Git argument cannot start with a hyphen: {arg}")
@@ -261,7 +261,7 @@ class GitOps:
         """
         try:
             # Check if there's an upstream configured first
-            rev_parse = self._run("rev-parse", "--abbrev-ref", "--", "@{u}", check=False)
+            rev_parse = self._run("rev-parse", "--abbrev-ref", "@{u}", check=False)
             if rev_parse.returncode != 0:
                 return False
 
@@ -285,12 +285,12 @@ class GitOps:
             # Validate args
             self._validate_arg(branch)
             self._validate_arg(remote)
-            # Check if both branches exist
-            rev_parse = self._run("rev-parse", "--verify", "--", branch, check=False)
+            # Check if both branches exist (--end-of-options prevents flag injection without breaking rev-parse)
+            rev_parse = self._run("rev-parse", "--verify", "--end-of-options", branch, check=False)
             if rev_parse.returncode != 0:
                 return False
             
-            rev_parse_remote = self._run("rev-parse", "--verify", "--", f"{remote}/{branch}", check=False)
+            rev_parse_remote = self._run("rev-parse", "--verify", "--end-of-options", f"{remote}/{branch}", check=False)
             if rev_parse_remote.returncode != 0:
                 # If remote branch doesn't exist, and local does, it's "unpushed"
                 return True
@@ -304,9 +304,9 @@ class GitOps:
     def branch_exists(self, branch: str) -> bool:
         """Check if a branch exists locally."""
         try:
-            # Validate branch name
+            # Validate branch name (--end-of-options prevents flag injection without breaking rev-parse)
             self._validate_arg(branch)
-            result = self._run("rev-parse", "--verify", "--", branch, check=False)
+            result = self._run("rev-parse", "--verify", "--end-of-options", branch, check=False)
             return result.returncode == 0
         except (subprocess.CalledProcessError, ValueError, Exception):
             return False
@@ -314,7 +314,7 @@ class GitOps:
     def get_current_branch(self) -> str | None:
         """Get the current branch name."""
         try:
-            result = self._run("rev-parse", "--abbrev-ref", "--", "HEAD")
+            result = self._run("rev-parse", "--abbrev-ref", "HEAD")
             return result.stdout.strip() or None
         except subprocess.CalledProcessError:
             return None
@@ -400,7 +400,7 @@ class GitOps:
             Full SHA-1 hash of HEAD, or empty string on failure.
         """
         try:
-            result = self._run("rev-parse", "--", "HEAD", check=False)
+            result = self._run("rev-parse", "HEAD", check=False)
             return result.stdout.strip() if result.returncode == 0 else ""
         except Exception:
             return ""
