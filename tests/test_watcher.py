@@ -1740,6 +1740,414 @@ def test_retry_comment_with_failure_emoji_ignored(
     mock_processor.process_comment.assert_not_called()
 
 
+class TestWatcherExtendedCoverage:
+    """Additional unit tests covering init validation, locking, stuck issues, cleanup, and loop error paths."""
+
+    def _write_config(self, tmp_path: Path, extra_lines: str = "", url: str = "https://git.example.com", token: str = "valid-test-token") -> Path:
+        project_dir = tmp_path / "proj"
+        project_dir.mkdir(exist_ok=True)
+        (project_dir / "CLAUDE.md").write_text("Project ID: 42\n")
+        url_line = f'GITLAB_URL="{url}"\n' if url is not None else ""
+        token_line = f'GITLAB_TOKEN="{token}"\n' if token is not None else ""
+        content = f"""
+{url_line}{token_line}DISCORD_WEBHOOK=""
+LABEL_IN_PROGRESS="In progress"
+LABEL_REVIEW="Review"
+POLL_INTERVAL=1
+{extra_lines}
+PROJECT_DIRS=(
+  "{project_dir}"
+)
+"""
+        cfg = tmp_path / "watcher.conf"
+        cfg.write_text(content)
+        return cfg
+
+    def test_init_verbose_and_writable_log_file(
+        self, tmp_path: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify verbose=True sets DEBUG level and writable LOG_FILE opens successfully."""
+        log_file = tmp_path / "logs" / "watcher.log"
+        cfg = self._write_config(tmp_path, extra_lines=f'LOG_FILE="{log_file}"\n')
+
+        watcher = Watcher(
+            config_path=str(cfg),
+            verbose=True,
+            disable_lock=True,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+            state=state_manager,
+        )
+        try:
+            assert watcher.logger.level == logging.DEBUG
+            assert log_file.exists()
+            assert len(watcher._log_handlers) == 1
+        finally:
+            watcher.stop()
+
+    def test_init_work_dir_symlink_raises_runtime_error(
+        self, tmp_path: Path, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock
+    ) -> None:
+        """Verify symlinked work_dir is rejected with RuntimeError."""
+        real_dir = tmp_path / "real_work"
+        real_dir.mkdir()
+        symlink_dir = tmp_path / "symlink_work"
+        symlink_dir.symlink_to(real_dir)
+
+        with pytest.raises(RuntimeError, match="symbolic link"):
+            Watcher(
+                config_path=str(config_file),
+                disable_lock=True,
+                work_dir=symlink_dir,
+                gitlab=mock_gitlab,
+                discord=mock_discord,
+                processor=mock_processor,
+            )
+
+    def test_init_work_dir_insecure_permissions_restricted(
+        self, tmp_path: Path, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock
+    ) -> None:
+        """Verify overly permissive work_dir permissions are restricted to 0700."""
+        import os
+
+        work_dir = tmp_path / "open_work"
+        work_dir.mkdir(mode=0o755)
+        os.chmod(work_dir, 0o755)
+
+        watcher = Watcher(
+            config_path=str(config_file),
+            disable_lock=True,
+            work_dir=work_dir,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+        )
+        try:
+            assert (work_dir.stat().st_mode & 0o777) == 0o700
+        finally:
+            watcher.stop()
+
+    @pytest.mark.parametrize(
+        "token,expected_match",
+        [
+            ("bad!token@123", "Invalid characters in GITLAB_TOKEN"),
+            ("short", "too short"),
+            ("", "GitLab token not found"),
+        ],
+    )
+    def test_init_invalid_or_missing_token_raises(
+        self, tmp_path: Path, token: str, expected_match: str, monkeypatch: pytest.MonkeyPatch, state_manager: StateManager
+    ) -> None:
+        """Verify invalid, short, or missing GITLAB_TOKEN raises ValueError."""
+        monkeypatch.delenv("GITLAB_TOKEN", raising=False)
+        cfg = self._write_config(tmp_path, token=token)
+
+        with patch.object(Watcher, "_extract_from_remote", return_value=("https://git.example.com", None)):
+            with pytest.raises(ValueError, match=expected_match):
+                Watcher(config_path=str(cfg), disable_lock=True, state=state_manager)
+
+    @pytest.mark.parametrize(
+        "url,expected_match",
+        [
+            ("ftp://git.example.com", "Invalid GitLab URL scheme"),
+            ("https://", "Missing hostname"),
+        ],
+    )
+    def test_init_invalid_url_raises(
+        self, tmp_path: Path, url: str, expected_match: str, state_manager: StateManager
+    ) -> None:
+        """Verify invalid GitLab URL scheme or missing hostname raises ValueError."""
+        cfg = self._write_config(tmp_path, url=url)
+
+        with pytest.raises(ValueError, match=expected_match):
+            Watcher(config_path=str(cfg), disable_lock=True, state=state_manager)
+
+    def test_init_missing_url_extracted_or_raises(
+        self, tmp_path: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify missing GITLAB_URL falls back to git remote extraction or raises ValueError."""
+        cfg = self._write_config(tmp_path, url="")
+
+        with patch.object(Watcher, "_extract_from_remote", return_value=(None, None)):
+            with pytest.raises(ValueError, match="GitLab URL must be set"):
+                Watcher(config_path=str(cfg), disable_lock=True, state=state_manager)
+
+        with patch.object(Watcher, "_extract_from_remote", return_value=("https://git.example.com", None)):
+            watcher = Watcher(
+                config_path=str(cfg),
+                disable_lock=True,
+                gitlab=mock_gitlab,
+                discord=mock_discord,
+                processor=mock_processor,
+                state=state_manager,
+            )
+            watcher.stop()
+
+    def test_init_forbidden_hostname_on_gaierror_raises(
+        self, tmp_path: Path, state_manager: StateManager
+    ) -> None:
+        """Verify forbidden metadata hostname raises ValueError even when DNS fails."""
+        import socket
+
+        cfg = self._write_config(tmp_path, url="https://metadata.google.internal")
+
+        with patch("socket.getaddrinfo", side_effect=socket.gaierror("DNS failed")):
+            with pytest.raises(ValueError, match="forbidden for security"):
+                Watcher(config_path=str(cfg), disable_lock=True, state=state_manager)
+
+    def test_acquire_lock_fcntl_none_and_conflict_and_generic_error(
+        self, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify _acquire_lock handles missing fcntl, lock contention, and generic OS errors."""
+        watcher = Watcher(
+            config_path=str(config_file),
+            disable_lock=True,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+            state=state_manager,
+        )
+        try:
+            # fcntl is None -> no-op
+            with patch("gitlab_watcher.watcher.fcntl", None):
+                watcher._acquire_lock()
+                assert watcher._lock_file is None
+
+            # Lock already held -> SystemExit(1)
+            with patch("gitlab_watcher.watcher.fcntl.flock", side_effect=BlockingIOError("locked")):
+                with pytest.raises(SystemExit) as exc_info:
+                    watcher._acquire_lock()
+                assert exc_info.value.code == 1
+
+            # Generic error -> logs warning without crashing
+            with patch("gitlab_watcher.watcher.fcntl.flock", side_effect=RuntimeError("unexpected")):
+                watcher._acquire_lock()
+                assert watcher._lock_file is None
+        finally:
+            watcher.stop()
+
+    def test_pin_hostname_resolves_pinned_and_unpinned_hosts(
+        self, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify _pin_hostname intercepts pinned host and passes through unpinned host."""
+        import socket
+
+        watcher = Watcher(
+            config_path=str(config_file),
+            disable_lock=True,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+            state=state_manager,
+        )
+        try:
+            watcher._pin_hostname("pinned.example.test", "127.0.0.1")
+            res = socket.getaddrinfo("pinned.example.test", 443, socket.AF_INET)
+            assert any(r[4][0] == "127.0.0.1" for r in res)
+
+            res_unpinned = socket.getaddrinfo("127.0.0.1", 80, socket.AF_INET)
+            assert len(res_unpinned) >= 1
+        finally:
+            watcher.stop()
+
+    @patch("gitlab_watcher.watcher.GitOps")
+    def test_extract_from_remote_unrecognized_format_returns_none(
+        self, mock_git_cls: Mock, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify _extract_from_remote returns (None, None) for non-URL remote strings."""
+        mock_git = Mock()
+        mock_git.get_remote_url.return_value = "/local/bare/repo.git"
+        mock_git_cls.return_value = mock_git
+
+        watcher = Watcher(
+            config_path=str(config_file),
+            disable_lock=True,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+            state=state_manager,
+        )
+        try:
+            assert watcher._extract_from_remote(watcher.config.projects[0].path) == (None, None)
+        finally:
+            watcher.stop()
+
+    @patch("gitlab_watcher.watcher.GitOps")
+    def test_get_stuck_issue_unpushed_commits_and_empty_or_error_mr_commits(
+        self, mock_git_cls: Mock, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify _get_stuck_issue retries when branch has unpushed commits, empty MR commits, or commit fetch fails."""
+        watcher = Watcher(
+            config_path=str(config_file),
+            disable_lock=True,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+            state=state_manager,
+        )
+        project = watcher.config.projects[0]
+        issue = Issue(iid=10, title="Stuck", description="", web_url="url", labels=["In progress"])
+        mr = MergeRequest(iid=5, title="MR", web_url="url", source_branch="10-stuck", state="opened")
+
+        try:
+            # Case 1: unpushed local commits
+            mock_git = Mock()
+            mock_git.has_unpushed_commits.return_value = True
+            mock_git_cls.return_value = mock_git
+            assert watcher._get_stuck_issue(project, [issue], [mr]) == (issue, True)
+
+            # Case 2: no unpushed commits, get_merge_request_commits raises -> treated as empty -> retry
+            mock_git.has_unpushed_commits.return_value = False
+            mock_gitlab.get_merge_request_commits.side_effect = RuntimeError("API error")
+            assert watcher._get_stuck_issue(project, [issue], [mr]) == (issue, True)
+
+            # Case 3: no unpushed commits, empty MR commits -> retry
+            mock_gitlab.get_merge_request_commits.side_effect = None
+            mock_gitlab.get_merge_request_commits.return_value = []
+            assert watcher._get_stuck_issue(project, [issue], [mr]) == (issue, True)
+        finally:
+            watcher.stop()
+
+    def test_check_issues_and_mr_status_skip_when_username_missing(
+        self, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify check_issues and check_mr_status return early when gitlab_username is empty."""
+        watcher = Watcher(
+            config_path=str(config_file),
+            disable_lock=True,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+            state=state_manager,
+        )
+        watcher.gitlab_username = ""
+        project = watcher.config.projects[0]
+
+        try:
+            watcher.check_issues(project)
+            watcher._warned_username = False
+            watcher.check_mr_status(project)
+
+            mock_gitlab.get_issues.assert_not_called()
+            mock_gitlab.get_merge_requests.assert_not_called()
+        finally:
+            watcher.stop()
+
+    def test_handle_merge_cleanup_missing_mr_and_cleanup_exception(
+        self, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify _handle_merge_cleanup removes inaccessible MRs and handles cleanup errors."""
+        watcher = Watcher(
+            config_path=str(config_file),
+            disable_lock=True,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+            state=state_manager,
+        )
+        project = watcher.config.projects[0]
+        try:
+            # MR returns None -> removed from state
+            state_manager.add_tracked_mr(project.project_id, 99, "99-gone")
+            mock_gitlab.get_merge_request.return_value = None
+            state = state_manager.load(project.project_id)
+            assert watcher._handle_merge_cleanup(project, state, []) is False
+            assert "99" not in state_manager.load(project.project_id).tracked_mrs
+
+            # Cleanup raises -> error logged, MR still removed
+            state_manager.add_tracked_mr(project.project_id, 100, "100-err")
+            mock_gitlab.get_merge_request.return_value = MergeRequest(
+                iid=100, title="Err MR", web_url="url", source_branch="100-err", state="merged"
+            )
+            mock_processor.cleanup_after_merge.side_effect = RuntimeError("git failed")
+            state = state_manager.load(project.project_id)
+            assert watcher._handle_merge_cleanup(project, state, []) is True
+            assert "100" not in state_manager.load(project.project_id).tracked_mrs
+        finally:
+            watcher.stop()
+
+    def test_find_and_process_comment_retry_in_memory_cache_clears_status(
+        self, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify a retry comment present in _processed_notes clears status and reprocesses."""
+        watcher = Watcher(
+            config_path=str(config_file),
+            disable_lock=True,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+            state=state_manager,
+        )
+        project = watcher.config.projects[0]
+        mr = MergeRequest(iid=12, title="MR", web_url="url", source_branch="12-feat", state="opened")
+        note = Note(id=200, body="please retry this", author_username="dev", system=False, award_emojis=[], discussion_id="d1")
+        mock_gitlab.get_notes.return_value = [note]
+        mock_gitlab.get_note_emojis.return_value = []
+        watcher._processed_notes.add(200)
+
+        try:
+            processed = watcher._find_and_process_comment(project, mr)
+            assert processed is True
+            mock_gitlab.delete_note_award_emojis.assert_called_once()
+            mock_processor.process_comment.assert_called_once()
+        finally:
+            watcher.stop()
+
+    def test_check_mr_status_clears_processed_notes_after_24h(
+        self, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify check_mr_status clears _processed_notes once 24 hours have elapsed."""
+        watcher = Watcher(
+            config_path=str(config_file),
+            disable_lock=True,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+            state=state_manager,
+        )
+        project = watcher.config.projects[0]
+        watcher._processed_notes.add(123)
+        watcher._last_cache_clear_time -= 90000
+        mock_gitlab.get_merge_requests.return_value = []
+
+        try:
+            watcher.check_mr_status(project)
+            assert len(watcher._processed_notes) == 0
+        finally:
+            watcher.stop()
+
+    def test_run_handles_generic_exception_and_stop_handles_cleanup_errors(
+        self, config_file: Path, mock_gitlab: MagicMock, mock_discord: MagicMock, mock_processor: MagicMock, state_manager: StateManager
+    ) -> None:
+        """Verify run() catches generic exceptions in main loop and stop() tolerates close errors."""
+        watcher = Watcher(
+            config_path=str(config_file),
+            disable_lock=True,
+            gitlab=mock_gitlab,
+            discord=mock_discord,
+            processor=mock_processor,
+            state=state_manager,
+        )
+        # Attach a failing lock file and stream handler to exercise stop() error branches
+        bad_lock = Mock()
+        bad_lock.close.side_effect = OSError("close failed")
+        watcher._lock_file = bad_lock
+
+        bad_handler = Mock(spec=logging.StreamHandler)
+        bad_handler.stream = Mock()
+        bad_handler.stream.close.side_effect = OSError("stream close failed")
+        watcher._log_handlers.append(bad_handler)
+
+        with patch.object(watcher, "check_mr_status", side_effect=[RuntimeError("boom"), KeyboardInterrupt]):
+            with patch("gitlab_watcher.watcher.time.sleep"):
+                with patch("gitlab_watcher.watcher.fcntl.flock", side_effect=OSError("unlock failed")):
+                    watcher.run()
+
+        assert watcher._lock_file is None
+
+
+
 
 
 

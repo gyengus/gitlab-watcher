@@ -478,3 +478,308 @@ class TestGitLabClientConfiguration:
         assert mock_request.call_args[1]["data"]["labels"] == "bug,agent:Senior Software Engineer"
 
 
+class TestGitLabClientExtended:
+    """Extended tests covering pagination, caching, emojis, commits, and error paths."""
+
+    @patch("requests.Session.request")
+    def test_get_current_user(self, mock_request: Mock, client: GitLabClient) -> None:
+        """Verify get_current_user calls the non-project /user endpoint and returns user dict."""
+        mock_request.return_value = Mock(
+            status_code=200,
+            json=lambda: {"id": 1, "username": "bot-user"},
+        )
+
+        user = client.get_current_user()
+
+        assert user == {"id": 1, "username": "bot-user"}
+        assert mock_request.call_args[0][1] == "https://git.example.com/api/v4/user"
+
+    @patch("requests.Session.request")
+    def test_get_project_member_access_level_handles_api_error(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify get_project_member_access_level returns None gracefully when API raises."""
+        mock_request.side_effect = requests.ConnectionError("timeout")
+
+        level = client.get_project_member_access_level(42, "alice")
+
+        assert level is None
+
+    @patch("requests.Session.request")
+    def test_request_preserves_response_on_request_exception(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify GitLabConnectionError preserves the attached response from RequestException."""
+        attached_response = Mock(status_code=502, text="Bad Gateway")
+        exc = requests.RequestException("proxy error", response=attached_response)
+        mock_request.side_effect = exc
+
+        with pytest.raises(GitLabConnectionError) as exc_info:
+            client._request("GET", "https://git.example.com/api/v4/user")
+
+        assert exc_info.value.response is attached_response
+
+    @patch("requests.Session.request")
+    def test_request_all_follows_pagination_headers(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify _request_all fetches multiple pages using X-Next-Page header."""
+        page1 = Mock(
+            status_code=200,
+            headers={"X-Next-Page": "2"},
+            json=lambda: [{"id": 1}],
+        )
+        page2 = Mock(
+            status_code=200,
+            headers={"X-Next-Page": ""},
+            json=lambda: [{"id": 2}],
+        )
+        mock_request.side_effect = [page1, page2]
+
+        items = client._request_all("GET", "https://git.example.com/api/v4/projects/42/issues")
+
+        assert items == [{"id": 1}, {"id": 2}]
+        assert mock_request.call_count == 2
+        assert mock_request.call_args_list[1][1]["params"]["page"] == 2
+
+    @patch("requests.Session.request")
+    def test_request_all_wraps_non_list_response(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify _request_all wraps a single JSON object response in a list."""
+        mock_request.return_value = Mock(
+            status_code=200,
+            headers={},
+            json=lambda: {"id": 99},
+        )
+
+        items = client._request_all("GET", "https://git.example.com/api/v4/projects/42/issues")
+
+        assert items == [{"id": 99}]
+
+    @patch("requests.Session.request")
+    def test_get_merge_request_commits_success(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify get_merge_request_commits returns commit list on success."""
+        mock_request.return_value = Mock(
+            status_code=200,
+            headers={},
+            json=lambda: [{"id": "abc123", "title": "Fix bug"}],
+        )
+
+        commits = client.get_merge_request_commits(42, 7)
+
+        assert len(commits) == 1
+        assert commits[0]["id"] == "abc123"
+
+    @patch("requests.Session.request")
+    def test_get_merge_request_commits_error_returns_empty(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify get_merge_request_commits returns empty list on API error."""
+        mock_request.side_effect = requests.ConnectionError("network down")
+
+        commits = client.get_merge_request_commits(42, 7)
+
+        assert commits == []
+
+    @patch("requests.Session.request")
+    def test_get_merge_request_uses_cache_and_invalidate_all(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify get_merge_request returns cached MR and invalidate_cache(None) clears it."""
+        mock_request.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                "iid": 10,
+                "title": "Cached MR",
+                "web_url": "https://git.example.com/mr/10",
+                "source_branch": "feat-10",
+                "state": "opened",
+                "author": {"username": "bot"},
+                "labels": ["Review"],
+            },
+        )
+
+        mr_first = client.get_merge_request(42, 10)
+        mr_second = client.get_merge_request(42, 10)
+
+        assert mr_first is not None and mr_second is not None
+        assert mr_second.title == "Cached MR"
+        assert mock_request.call_count == 1
+
+        # Clear entire cache and ensure next call hits API again
+        client.invalidate_cache()
+        client.get_merge_request(42, 10)
+        assert mock_request.call_count == 2
+
+    @patch("requests.Session.request")
+    def test_get_merge_request_missing_iid_returns_none(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify get_merge_request returns None when response payload lacks iid."""
+        mock_request.return_value = Mock(status_code=200, json=lambda: {"error": "unexpected"})
+
+        mr = client.get_merge_request(42, 11)
+
+        assert mr is None
+
+    @patch("requests.Session.request")
+    def test_get_notes_exception_returns_empty_list(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify get_notes returns empty list when API call fails."""
+        mock_request.side_effect = requests.ConnectionError("failed")
+
+        notes = client.get_notes(42, 1)
+
+        assert notes == []
+
+    @patch("requests.Session.request")
+    def test_create_merge_request_missing_iid_returns_none(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify create_merge_request returns None when response payload lacks iid."""
+        mock_request.return_value = Mock(status_code=201, json=lambda: {"message": "no iid"})
+
+        mr = client.create_merge_request(42, "feat", "master", "Title", "Desc")
+
+        assert mr is None
+
+    @patch("requests.Session.request")
+    def test_get_note_emojis_success_and_error(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify get_note_emojis extracts emoji names and falls back to [] on error."""
+        mock_request.return_value = Mock(
+            status_code=200,
+            json=lambda: [{"name": "eyes"}, {"name": "thumbsup"}, {"invalid": True}],
+        )
+        assert client.get_note_emojis(42, 1, 99) == ["eyes", "thumbsup"]
+
+        mock_request.side_effect = requests.ConnectionError("err")
+        assert client.get_note_emojis(42, 1, 99) == []
+
+    @patch("requests.Session.request")
+    def test_create_note_reply_empty_discussion_and_error(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify create_note_reply handles empty discussion_id, success, and API error."""
+        assert client.create_note_reply(42, 1, "", "reply") is False
+        mock_request.assert_not_called()
+
+        mock_request.return_value = Mock(status_code=201)
+        assert client.create_note_reply(42, 1, "disc-1", "reply") is True
+
+        mock_request.side_effect = requests.ConnectionError("err")
+        assert client.create_note_reply(42, 1, "disc-1", "reply") is False
+
+    @patch("requests.Session.request")
+    def test_create_note_award_emoji_discussion_already_taken(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify discussion-scoped award emoji treats 'already been taken' as success."""
+        mock_request.return_value = Mock(
+            status_code=400,
+            text='{"message": ["Award emoji has already been taken"]}',
+        )
+
+        result = client.create_note_award_emoji(42, 1, 10, "eyes", discussion_id="disc-1")
+
+        assert result is True
+        assert mock_request.call_count == 1
+
+    @patch("requests.Session.request")
+    def test_create_note_award_emoji_discussion_api_error_falls_back_to_mr_scoped(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify discussion-scoped API error falls back to MR-scoped endpoint."""
+        mock_request.side_effect = [
+            Mock(status_code=400, text="Bad request"),
+            Mock(status_code=201),
+        ]
+
+        result = client.create_note_award_emoji(42, 1, 10, "eyes", discussion_id="disc-1")
+
+        assert result is True
+        assert mock_request.call_count == 2
+        assert "/notes/10/award_emoji" in mock_request.call_args_list[1][0][1]
+
+    @patch("requests.Session.request")
+    def test_create_note_award_emoji_discussion_generic_error_falls_back(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify discussion-scoped generic error falls back to MR-scoped endpoint."""
+        mock_request.side_effect = [
+            requests.ConnectionError("temp error"),
+            Mock(status_code=201),
+        ]
+
+        result = client.create_note_award_emoji(42, 1, 10, "eyes", discussion_id="disc-1")
+
+        assert result is True
+        assert mock_request.call_count == 2
+
+    @patch("requests.Session.request")
+    def test_create_note_award_emoji_mr_scoped_already_taken_and_failures(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify MR-scoped award emoji handles already-taken, API errors, and generic errors."""
+        # Already taken returns True
+        mock_request.return_value = Mock(
+            status_code=400,
+            text="Name has already been taken",
+        )
+        assert client.create_note_award_emoji(42, 1, 10, "eyes") is True
+
+        # API error with response text returns False
+        mock_request.return_value = Mock(status_code=400, text="Invalid emoji")
+        assert client.create_note_award_emoji(42, 1, 10, "bad") is False
+
+        # API error without response text returns False
+        mock_request.return_value = Mock(status_code=400, text="")
+        assert client.create_note_award_emoji(42, 1, 10, "bad") is False
+
+        # Generic exception with response attribute returns False
+        err_with_resp = requests.RequestException("fail", response=Mock(text="server error"))
+        mock_request.side_effect = err_with_resp
+        assert client.create_note_award_emoji(42, 1, 10, "eyes") is False
+
+        # Generic exception without response returns False
+        mock_request.side_effect = requests.ConnectionError("offline")
+        assert client.create_note_award_emoji(42, 1, 10, "eyes") is False
+
+    @patch("requests.Session.request")
+    def test_get_mr_award_emojis_success_and_error(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify get_mr_award_emojis returns emoji list and handles errors."""
+        mock_request.return_value = Mock(
+            status_code=200,
+            headers={},
+            json=lambda: [{"id": 1, "name": "rocket"}],
+        )
+        assert client.get_mr_award_emojis(42, 5) == [{"id": 1, "name": "rocket"}]
+
+        mock_request.side_effect = requests.ConnectionError("err")
+        assert client.get_mr_award_emojis(42, 5) == []
+
+    @patch("requests.Session.request")
+    def test_delete_note_award_emojis_non_list_and_delete_failure(
+        self, mock_request: Mock, client: GitLabClient
+    ) -> None:
+        """Verify delete_note_award_emojis handles non-list payloads and partial DELETE failures."""
+        # Non-list response returns False
+        mock_request.return_value = Mock(status_code=200, json=lambda: {"unexpected": True})
+        assert client.delete_note_award_emojis(42, 1, 10, ["eyes"]) is False
+
+        # DELETE raises error -> returns False
+        mock_request.side_effect = [
+            Mock(status_code=200, json=lambda: [{"id": 55, "name": "eyes"}]),
+            requests.ConnectionError("delete failed"),
+        ]
+        assert client.delete_note_award_emojis(42, 1, 10, ["eyes"]) is False
+
+
+

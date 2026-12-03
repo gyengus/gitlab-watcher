@@ -362,3 +362,101 @@ PROJECT_DIRS=(
             config = load_config(str(config_path))
 
             assert len(config.projects) == 1
+
+
+class TestConfigExtendedCoverage:
+    """Extended tests for bash parsing edge cases, project ID validation, and path security."""
+
+    def test_parse_bash_config_malformed_quotes_handled_gracefully(self, tmp_path: Path) -> None:
+        """Verify unclosed quotes in multiline arrays, inline arrays, and simple values do not crash."""
+        cfg = tmp_path / "bad_quotes.conf"
+        cfg.write_text(
+            'MULTI=(\n'
+            '  "valid"\n'
+            '  "unclosed\n'
+            ')\n'
+            'INLINE=("unclosed)\n'
+            'SIMPLE="unclosed\n'
+        )
+
+        parsed = parse_bash_config(cfg)
+
+        assert parsed["MULTI"] == ["valid"]
+        assert parsed["INLINE"] == []
+        assert parsed["SIMPLE"] == ""
+
+    def test_extract_project_id_zero_returns_none(self, tmp_path: Path) -> None:
+        """Verify Project ID: 0 is rejected as non-positive."""
+        doc = tmp_path / "PROJECT.md"
+        doc.write_text("Project ID: 0\n")
+
+        assert extract_project_id(doc) is None
+
+    def test_load_config_world_writable_and_list_coercions(self, tmp_path: Path) -> None:
+        """Verify world-writable config warns, list values use first element, and sensitive dirs are skipped."""
+        import os
+
+        valid_proj = tmp_path / "valid_proj"
+        valid_proj.mkdir()
+        (valid_proj / "PROJECT.md").write_text("Project ID: 101\n")
+
+        cfg = tmp_path / "list_vals.conf"
+        cfg.write_text(
+            f'GITLAB_URL=("https://git.example.com" "https://other.example.com")\n'
+            f'GITLAB_TOKEN="valid-token"\n'
+            f'POLL_INTERVAL=(45 60)\n'
+            f'GITLAB_SSL_VERIFY=(false true)\n'
+            f'PROJECT_DIRS=(\n'
+            f'  ""\n'
+            f'  "#commented"\n'
+            f'  "/etc"\n'
+            f'  "{valid_proj}"\n'
+            f')\n'
+        )
+        os.chmod(cfg, 0o666)
+
+        config = load_config(str(cfg))
+
+        assert config.gitlab_url == "https://git.example.com"
+        assert config.poll_interval == 45
+        assert config.gitlab_ssl_verify is False
+        assert len(config.projects) == 1
+        assert config.projects[0].project_id == 101
+
+    def test_load_config_skips_world_writable_and_unresolvable_project_dirs(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify world-writable project directories and resolution errors are skipped safely."""
+        import os
+        from unittest.mock import patch
+
+        valid_proj = tmp_path / "valid_proj"
+        valid_proj.mkdir()
+        (valid_proj / "PROJECT.md").write_text("Project ID: 102\n")
+
+        open_proj = tmp_path / "open_proj"
+        open_proj.mkdir()
+        (open_proj / "PROJECT.md").write_text("Project ID: 77\n")
+        os.chmod(open_proj, 0o777)
+
+        cfg = tmp_path / "proj_sec.conf"
+        cfg.write_text(
+            f'GITLAB_URL="https://git.example.com"\n'
+            f'GITLAB_TOKEN="valid-token"\n'
+            f'PROJECT_DIRS=("{open_proj}" "{valid_proj}")\n'
+        )
+
+        config = load_config(str(cfg))
+        assert [p.project_id for p in config.projects] == [102]
+
+        # Also test resolve() raising RuntimeError for the first project dir
+        orig_resolve = Path.resolve
+
+        def flaky_resolve(self: Path, strict: bool = False) -> Path:
+            if self.name == "open_proj":
+                raise RuntimeError("symlink loop")
+            return orig_resolve(self, strict=strict)
+
+        with patch.object(Path, "resolve", flaky_resolve):
+            config2 = load_config(str(cfg))
+            assert [p.project_id for p in config2.projects] == [102]

@@ -424,3 +424,81 @@ class TestGitOps:
         """Test failed get_current_commit."""
         mock_run.return_value = Mock(returncode=1)
         assert git_ops.get_current_commit() == ""
+
+
+class TestGitOpsExtendedCoverage:
+    """Extended tests covering argument validation, command allowlist, and error branches."""
+
+    def test_validate_arg_edge_cases(self, git_ops: GitOps) -> None:
+        """Verify _validate_arg handles empty args, message sanitization, safe flags, and invalid inputs."""
+        assert git_ops._validate_arg("") == ""
+        assert git_ops._validate_arg("-n10", command="log") == "-n10"
+        assert git_ops._validate_arg("--", command="fetch") == "--"
+
+        with pytest.raises(ValueError, match="Null character"):
+            git_ops._validate_arg("bad\0msg", is_message=True)
+
+        with pytest.raises(ValueError, match="Shell metacharacters"):
+            git_ops._validate_arg("bad; rm -rf /", is_message=True)
+
+        with pytest.raises(ValueError, match="cannot start with a hyphen"):
+            git_ops._validate_arg("--upload-pack=evil", command="fetch")
+
+        with pytest.raises(ValueError, match="Potential config injection"):
+            git_ops._validate_arg("core.sshCommand=evil", command="config")
+
+        with pytest.raises(ValueError, match="Invalid characters"):
+            git_ops._validate_arg("bad branch name")
+
+    def test_run_empty_and_unauthorized_subcommand(self, git_ops: GitOps) -> None:
+        """Verify _run returns empty result for no args and rejects unauthorized subcommands."""
+        res = git_ops._run()
+        assert res.returncode == 0
+        assert res.stdout == ""
+
+        with pytest.raises(ValueError, match="Unauthorized git command"):
+            git_ops._run("clean", "-fd")
+
+    @patch("subprocess.run")
+    def test_checkout_create_switches_to_existing_branch(
+        self, mock_run: Mock, git_ops: GitOps
+    ) -> None:
+        """Verify checkout(create=True) succeeds without -b when branch already exists."""
+        mock_run.side_effect = [
+            Mock(stdout="master\n", returncode=0),
+            Mock(stdout="", returncode=0),
+        ]
+
+        ok, err = git_ops.checkout("existing-branch", create=True)
+
+        assert ok is True
+        assert err == ""
+        assert "-b" not in mock_run.call_args_list[1][0][0]
+
+    @patch("subprocess.run")
+    def test_push_without_branch_uses_remote_only(
+        self, mock_run: Mock, git_ops: GitOps
+    ) -> None:
+        """Verify push(branch=None) pushes the remote without a branch argument."""
+        mock_run.return_value = Mock(returncode=0)
+
+        assert git_ops.push(remote="origin", branch=None) is True
+        cmd = mock_run.call_args[0][0]
+        assert cmd[-2:] == ["origin", "--"]
+
+    @patch("subprocess.run")
+    def test_error_paths_return_false_or_empty(
+        self, mock_run: Mock, git_ops: GitOps
+    ) -> None:
+        """Verify delete_branch, status/commit queries, add, and commit handle subprocess errors."""
+        mock_run.side_effect = RuntimeError("unexpected")
+        assert git_ops.delete_branch("feat") is False
+        assert git_ops.has_unpushed_to_remote() is False
+        assert git_ops.has_unpushed_commits("feat") is False
+        assert git_ops.has_uncommitted_changes() is False
+        assert git_ops.get_current_commit() == ""
+
+        mock_run.side_effect = subprocess.CalledProcessError(1, "git")
+        assert git_ops.add(".") is False
+        assert git_ops.commit("msg") is False
+
