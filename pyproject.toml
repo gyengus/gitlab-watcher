@@ -61,3 +61,10 @@ where = ["src"]
 write_to = "src/gitlab_watcher/_version.py"
 fallback_version = "1.0.0.dev0"
 local_scheme = "no-local-version"
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: integration tests using real git repositories, filesystem state, or subprocesses",
+    "smoke: fast smoke tests verifying CLI entry points and module execution",
+    "contract: API contract tests verifying GitLab API v4 payload parsing and error schemas",
+]

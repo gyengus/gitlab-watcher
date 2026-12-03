@@ -1,0 +1,21 @@
+[
+  {
+    "id": 12,
+    "username": "Alice",
+    "name": "Alice Dev",
+    "state": "active",
+    "access_level": 40,
+    "expires_at": null,
+    "membership_state": "active"
+  },
+  {
+    "id": 19,
+    "username": "bob-external",
+    "name": "Bob Guest",
+    "state": "active",
+    "access_level": 10,
+    "expires_at": "2026-12-31",
+    "membership_state": "active"
+  }
+]
+
